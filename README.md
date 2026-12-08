@@ -1,61 +1,82 @@
 # mac-relocatable-nix-launcher
 
-Self-locating Mach-O userspace launchers (`_NSGetExecutablePath`) for relocatable Nix binaries and `#!` scripts on macOS.
+**Outcome:** A single 34,528-byte self-locating Mach-O launcher binary (`reloc-launcher`) relocates both unmodified Nix Mach-O executables and `#!` scripts on stock Apple Silicon macOS without editing target binaries or changing the kernel. Across a real `jq` and `bash` closure copied out of `/nix/store`, all 11 wrapped entrypoints—including `#!` scripts and a nested `#!` script—ran cleanly under a kernel sandbox blocking `/nix/store`. However, using a flat `.reloc-libs` symlink farm with `DYLD_LIBRARY_PATH` introduces library filename-collision risk and environment leakage to non-SIP child processes.
 
-Part of the [`smorinlabs/mac-relocatable-nix`](https://github.com/smorinlabs/mac-relocatable-nix) experiment series.
+This repository is Experiment 2 of five in the [`smorinlabs/mac-relocatable-nix`](https://github.com/smorinlabs/mac-relocatable-nix) series, which tests whether Linux relocatable-Nix strategies work on macOS.
 
-## Inspiration
+## Inspiration and Context
 
-This experiment is the macOS port of the TacoSprint 2026 userspace launcher approach developed alongside Farid Zakaria:
+This experiment is the macOS port of the TacoSprint 2026 userspace launcher approach developed by Alan Urmancheev alongside Farid Zakaria:
 
-- [`alurm/relocatable-nix`](https://github.com/alurm/relocatable-nix) — Alan Urmancheev's self-locating launcher for Linux Nix executables and `#!` scripts
-- [*TacoSprint 2026: making Nix more relocatable, fixing shebangs and sending my first kernel patch*](https://alurm.github.io/blog/2026-06-26-tacosprint.html) (Jun 26, 2026)
-- Farid Zakaria's [*Nix needs relocatable binaries*](https://fzakaria.com/2026/06/21/nix-needs-relocatable-binaries) (Jun 21, 2026)
+- [`alurm/relocatable-nix`](https://github.com/alurm/relocatable-nix), the Linux tool that replaces Nix executables and `#!` scripts with tiny self-locating launchers.
+- [*TacoSprint 2026: making Nix more relocatable, fixing shebangs and sending my first kernel patch*](https://alurm.github.io/blog/2026-06-26-tacosprint.html) (June 26, 2026), Alan Urmancheev's write-up comparing kernel `$ORIGIN` patches against userspace launchers.
+- [*Nix needs relocatable binaries*](https://fzakaria.com/2026/06/21/nix-needs-relocatable-binaries) (June 21, 2026), Farid Zakaria's problem statement.
 
-On Linux, `alurm/relocatable-nix` wraps every executable and `#!` script in a tiny binary that reads `/proc/self/exe` and runs `ld.so --library-path <symlink-farm> --argv0 <orig> <target>`, with the major caveat that `/proc/self/exe` then points to `ld.so`.
+On Linux, `alurm/relocatable-nix` reads `/proc/self/exe` (the kernel symlink to the running executable) and executes `ld.so --library-path <symlink-farm> --argv0 <orig> <target>`. Because Linux runs the dynamic linker as the main image, `/proc/self/exe` points to `ld.so` instead of the real binary, which breaks self-locating programs.
 
-## Approach
+On macOS, `dyld` (the fixed system dynamic linker) checks `DYLD_LIBRARY_PATH` (the environment variable listing directories to search before linked library paths) ahead of absolute `LC_LOAD_DYLIB` paths for non-SIP binaries. That lets the macOS launcher call `execv` directly on the real binary instead of invoking a dynamic linker.
 
-`src/launcher.c` compiles into a single 34 KB signed Mach-O binary (`reloc-launcher`) that can be copied over any entrypoint in `bin/` without recompiling or re-signing target binaries:
+## How the Experiment Works
 
-1. `scripts/wrap_store.py` builds a relative `.reloc-libs/` symlink farm of `.dylib` files in the relocated store.
-2. For each Mach-O binary in `bin/`, it moves `foo` to `.foo.real`, copies `reloc-launcher` to `foo`, and writes a tiny sidecar `.foo.reloc` specifying `mode=bin`, `target=.foo.real`, and `lib_dir=../../.reloc-libs`.
-3. For each `#!` script pointing into the store prefix, it moves `demo.sh` to `.demo.sh.real`, copies `reloc-launcher` to `demo.sh`, and writes `.demo.sh.reloc` with `mode=script`, `interp=<relative path to interpreter>`, and optional `interp_arg`.
-4. At runtime, `reloc-launcher` calls `_NSGetExecutablePath()` + `realpath()`, reads its adjacent `.reloc` sidecar, sets `DYLD_LIBRARY_PATH` to the resolved symlink farm, and calls `execv()` directly on the real binary or script interpreter.
+`src/launcher.c` compiles into one 34,528-byte (about 34 KB) Mach-O binary (`reloc-launcher`) that is small enough to copy across entrypoints without recompiling or re-signing target binaries. The setup script `scripts/wrap_store.py` prepares a relocated store in three steps:
 
-Because macOS uses system `/usr/lib/dyld` and honors `DYLD_LIBRARY_PATH` ahead of absolute `LC_LOAD_DYLIB` paths for non-SIP binaries, this experiment requires **zero binary patching** (`install_name_tool` is never called).
+1. Builds a relative `.reloc-libs/` symlink farm containing symlinks to every `.dylib` shared library in the relocated store.
+2. For each Mach-O binary in `bin/`, renames `foo` to `.foo.real`, copies `reloc-launcher` to `foo`, and writes a sidecar configuration file `.foo.reloc` containing `mode=bin`, `target=.foo.real`, and `lib_dir=../../.reloc-libs`.
+3. For each `#!` script in `bin/` whose interpreter starts with the store prefix, renames `demo.sh` to `.demo.sh.real`, copies `reloc-launcher` to `demo.sh`, and writes `.demo.sh.reloc` containing `mode=script`, `target=.demo.sh.real`, `interp=<relative path to interpreter>`, and optional `interp_arg`.
 
-## Running the Experiment
+The sequence below shows how a call flows at runtime without patching the target binary's Mach-O headers.
+
+```text
+[Caller] --execv(".../bin/jq")--> [reloc-launcher at bin/jq]
+                                       |
+      1. _NSGetExecutablePath() + realpath() finds own directory
+      2. Reads adjacent sidecar bin/.jq.reloc
+      3. Prepends resolved .reloc-libs/ to DYLD_LIBRARY_PATH
+                                       |
+                                       +--execv(".../bin/.jq.real", orig argv[0])--> [Real unpatched jq]
+```
+
+Reading: `install_name_tool` is never invoked, `argv[0]` stays `.../bin/jq`, and `_NSGetExecutablePath()` inside the target points to `.../bin/.jq.real` (the real binary rather than a dynamic linker, though its basename has the `.real` suffix).
+
+## Prerequisites and Verification
+
+The experiment includes two test harnesses:
+
+- **Synthetic store fixture (`synthetic/run_synthetic.sh`):** Requires only macOS Xcode Command Line Tools (`clang`, `otool`, and `python3`). It builds a mock store tree, moves it once, deletes the original store, wraps it, runs both the binary and `#!` script, and then moves the wrapped tree a second time (`mv moved moved-again`) to prove location independence.
+- **Real Nix closure fixture (`real-nix/run_real_nix.sh`):** Additionally requires Nix and existing `jq` and `bash-interactive` packages in `/nix/store`. Every check runs inside `sandbox-exec` (the macOS Seatbelt sandbox CLI) denying both `file-read*` and `process-exec*` on `/nix/store`, and verifies zero `/nix/store` loads via `DYLD_PRINT_LIBRARIES=1`.
+
+Run both harnesses with one command, or run either harness individually:
 
 ```bash
 ./run_all.sh
+./synthetic/run_synthetic.sh
+./real-nix/run_real_nix.sh
 ```
 
-Or run each harness individually:
-
-```bash
-./synthetic/run_synthetic.sh   # Requires only Xcode Command Line Tools (no Nix needed)
-./real-nix/run_real_nix.sh     # Copies jq and bash closures from local /nix/store
-```
+How success is observed: the command exits with status `0`, `otool -L` confirms the hidden `.app.real` binary still contains the deleted original path, `DYLD_PRINT_LIBRARIES=1` reports `real_nix_store_loads=0`, and both the wrapped `#!` script and nested `#!` script print valid JSON output.
 
 ## Observed Results
 
-Measured on **macOS 27.2.1** (`Darwin 27.2.0`, Apple Silicon `arm64`, `Nix 2.31.6`):
+All measurements below were observed on **macOS 27.2.1** (`Darwin 27.2.0`, Apple Silicon `arm64`, System Integrity Protection enabled, `Nix 2.31.6`). The table answers how well self-locating Mach-O launchers handle unpatched binaries, `#!` scripts, store moves, and SIP boundaries.
 
-| Test Case | Outcome | Observed Detail |
-|---|---|---|
-| Synthetic unpatched binary (orig store deleted) | **PASS** (`exit=0`) | `otool -L .app.real` still points to the deleted original store, yet `dyld` loaded `libgreet.dylib` from the relocated store via `DYLD_LIBRARY_PATH`. |
-| Synthetic `#!` script (orig store deleted) | **PASS** (`exit=0`) | Launcher resolved relative interpreter and ran cleanly. |
-| Second move (`mv moved moved-again`) | **PASS** (`exit=0`) | Both wrapped binary and wrapped `#!` script worked immediately with no re-wrapping. |
-| Real `/nix/store` `jq` + `bash` + `bashbug` + `demo.sh` (57 `.dylib` symlinks, 11 wrapped entrypoints) under `sandbox-exec` blocking `/nix/store` | **PASS** (`exit=0`) | Unpatched `jq` loaded only relocated `libjq.1.dylib` and `libonig.5.dylib` (**`real_nix_store_loads=0`**); `demo.sh` ran relocated `bash` and piped into relocated `jq`. |
-| SIP boundary (`/bin/sh` child process) | **STRIPPED, THEN RECOVERED** | `/bin/sh` stripped `DYLD_LIBRARY_PATH` (`DYLD=STRIPPED`), as expected under SIP, but invoking the wrapped `jq` launcher from inside `/bin/sh` re-injected `DYLD_LIBRARY_PATH` and succeeded (`survived`). |
-| Nested `#!` script (`caller.sh` -> `demo.sh` -> `bash`) | **PASS** (`exit=0`) | Because `demo.sh` was replaced by a real Mach-O launcher binary, XNU allowed another `#!` script to use `demo.sh` as its interpreter—bypassing XNU's prohibition on recursive `#!` scripts. |
+| Test case | Expected | Observed outcome | Key evidence |
+|---|---|---|---|
+| Synthetic unpatched binary after deleting original store | Pass | Pass (`exit=0`) | `otool -L .app.real` still referenced the deleted store, but `dyld` loaded `libgreet.dylib` from the relocated `.reloc-libs` farm. |
+| Synthetic `#!` script after deleting original store | Pass | Pass (`exit=0`) | Launcher resolved the relative interpreter path from `_NSGetExecutablePath()` and executed it. |
+| Second relocation (`mv moved moved-again`) | Pass | Pass (`exit=0`) | Both wrapped binary and wrapped `#!` script ran immediately without re-wrapping. |
+| Real `/nix/store` `jq`, `bash`, `bashbug`, and `demo.sh` under `sandbox-exec` (57 `.dylib` symlinks linked; 11 entrypoints wrapped) | Pass | Pass (`exit=0`) | Unpatched `jq` loaded only relocated `libjq.1.dylib` and `libonig.5.dylib` (`real_nix_store_loads=0`). Wrapped `demo.sh` invoked wrapped `bash` and piped into wrapped `jq`. |
+| SIP child-process boundary (`/bin/sh` invoked inside relocated `bash`) | Stripped, then recovered | Stripped, then recovered (`exit=0`) | SIP-protected `/bin/sh` cleared `DYLD_LIBRARY_PATH` (`DYLD=STRIPPED`), but invoking the wrapped `jq` launcher from inside `/bin/sh` re-injected `DYLD_LIBRARY_PATH` and printed `survived`. |
+| Nested `#!` script (`caller.sh` -> `#!demo.sh` -> `bash`) | Pass | Pass (`exit=0`) | Because `demo.sh` was replaced by a real Mach-O binary, XNU accepted `demo.sh` as a `#!` interpreter—bypassing XNU's prohibition on recursive `#!` scripts. |
 
-## Takeaways & Trade-Offs
+Reading: self-locating Mach-O launchers relocate both unmodified binaries and `#!` scripts on stock macOS, recover cleanly across SIP `/bin/sh` boundaries when calling wrapped entrypoints, and uniquely restore recursive `#!` support on XNU.
 
-- **Cleaner than Linux `ld.so` wrapping:** `_NSGetExecutablePath()` points to `.app.real` (the real binary, not a dynamic linker) and `argv[0]` is preserved (`.../bin/app`).
-- **Remaining caveats of pure `DYLD_LIBRARY_PATH`:**
-  - A flat `.reloc-libs/` symlink farm risks filename collisions if two packages in one closure need different versions of the same `.dylib` soname.
-  - `DYLD_LIBRARY_PATH` leaks to non-SIP child processes and gets stripped across SIP boundaries (`/bin/sh`, `/usr/bin/env`).
-  - `_NSGetExecutablePath()` reports `.app.real` instead of `app`.
-- **Best practical macOS hybrid:** combine [`mac-relocatable-nix-macho-rpath`](https://github.com/smorinlabs/mac-relocatable-nix-macho-rpath) (`@loader_path` for Mach-O binaries) with this repo's `--scripts-only --no-lib-farm` mode for `#!` scripts—eliminating both `DYLD_LIBRARY_PATH` and the symlink farm completely.
+## Trade-Offs and Limits
+
+- **Flat symlink farm collisions:** Placing all `.dylib` symlinks into one `.reloc-libs/` directory fails if two packages inside the same closure require different versions of a shared library that share the same filename.
+- **Environment leakage:** Setting `DYLD_LIBRARY_PATH` exposes the store's shared libraries to any non-SIP child process spawned by the wrapped binary.
+- **Executable basename change:** Inside the target process, `_NSGetExecutablePath()` reports `.foo.real` instead of `foo`, which can affect tools that inspect their own executable filename (rather than `argv[0]`).
+- **Hardcoded data strings:** Launchers do not rewrite absolute `/nix/store` data or config paths compiled into binaries.
+
+## Recommended Hybrid Usage
+
+To eliminate both `DYLD_LIBRARY_PATH` and the flat `.reloc-libs/` farm completely, combine [`smorinlabs/mac-relocatable-nix-macho-rpath`](https://github.com/smorinlabs/mac-relocatable-nix-macho-rpath) (`@loader_path` for Mach-O binaries) with this script's `--scripts-only --no-lib-farm` flags so only `#!` scripts receive compiled Mach-O launchers.
