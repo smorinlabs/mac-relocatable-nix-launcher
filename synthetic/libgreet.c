@@ -1,0 +1,2 @@
+#include <stdio.h>
+const char *greet_message(void) { return "hello from unpatched libgreet.dylib"; }
